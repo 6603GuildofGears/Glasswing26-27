@@ -76,6 +76,31 @@ public class Glasswing_blue extends LinearOpMode {
     static final double AIM_Y_BEFORE_FLIP = 56.0;    // robot Pedro y above AIM_FLIP_Y (where we start)
     static final double AIM_Y_AFTER_FLIP = 79.0;     // robot Pedro y at or below AIM_FLIP_Y
 
+    // ---- Turret auto-aim ----
+    static final String TURRET1_NAME = "turret1";
+    static final String TURRET2_NAME = "turret2";
+    // Pod offsets from the robot's tracking point, in inches. X pod: +left. Y pod: +forward.
+    static final double FORWARD_POD_Y = 7.324556;
+    static final double STRAFE_POD_X = 0;
+    // Axon Max in servo mode: ~355 deg for the full 0..1 range. TUNE these to the real build:
+    // TURRET_SERVO_PER_TURRET = servo degrees per turret degree (servo-to-turret gearing; 1 = direct drive)
+    static final double SERVO_RANGE_DEG = 355;
+    static final double TURRET_SERVO_PER_TURRET = 1.0;
+    // Servo position (0..1) when the turret is at its zero angle (pointing left). Travel from zero is negative,
+    // so zero sits at 1.0 and the turret sweeps toward 0. If it sweeps the wrong way, set this to 0.0 and
+    // TURRET_SERVO_SIGN to -1.
+    static final double TURRET_SERVO_POS_AT_ZERO = 1.0;
+    static final double TURRET_SERVO_SIGN = 1;
+    // Reverse a servo that is mounted mirrored so both push the turret the same way
+    static final boolean REVERSE_TURRET1 = false;
+    static final boolean REVERSE_TURRET2 = false;
+    // The turret starts at its zero angle: the robot's LEFT, +90 deg from the front. It sweeps 270 deg
+    // clockwise from there (left -> front -> right -> back), so the left-rear quadrant is unreachable.
+    static final double TURRET_ZERO_ANGLE_DEG = 90;
+    static final double TURRET_MIN_ANGLE_DEG = -270;
+    static final double TURRET_MAX_ANGLE_DEG = 0;
+    static final double TURRET_LIMIT_MARGIN_DEG = 3;
+
         static final String PRISM_NAME = "prism";
         static final double LED_FULL_SEC = 1.0;           // sensor in range this long starts the green flash sequence
 
@@ -89,10 +114,12 @@ public class Glasswing_blue extends LinearOpMode {
 
         // Intake
         DcMotor intake = hardwareMap.get(DcMotor.class, "intake");
+                DcMotor intake2 = hardwareMap.get(DcMotor.class, "intake2");
         Servo flowerBar = hardwareMap.get(Servo.class, "flowerBar");
 
         // Pinpoint
         GoBildaPinpointDriver pinpoint = hardwareMap.get(GoBildaPinpointDriver.class, "pinpoint");
+        pinpoint.setOffsets(FORWARD_POD_Y, STRAFE_POD_X, DistanceUnit.INCH);
         pinpoint.resetPosAndIMU();
 
         // REV Control Hub internal IMU (hardware config name "imu"); set these to match how the hub is mounted
@@ -109,6 +136,7 @@ public class Glasswing_blue extends LinearOpMode {
         backRightMotor.setDirection(DcMotor.Direction.REVERSE);
 
         intake.setDirection(DcMotor.Direction.FORWARD);
+        intake2.setDirection(DcMotor.Direction.FORWARD);
         flowerBar.setDirection(Servo.Direction.REVERSE);
 
         // Motor modes
@@ -117,6 +145,7 @@ public class Glasswing_blue extends LinearOpMode {
         frontRightMotor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         backRightMotor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         intake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        intake2.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
 
         // Brake when there is no drive input so the robot doesn't coast
         frontLeftMotor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
@@ -126,6 +155,14 @@ public class Glasswing_blue extends LinearOpMode {
 
         // Intake distance sensor (optional)
         DistanceSensor distanceSensor = hardwareMap.tryGet(DistanceSensor.class, DISTANCE_SENSOR_NAME);
+
+        // Turret servos (servo mode); the turret must start at its zero angle (pointing left)
+        Servo turret1 = hardwareMap.get(Servo.class, TURRET1_NAME);
+        Servo turret2 = hardwareMap.get(Servo.class, TURRET2_NAME);
+        turret1.setDirection(REVERSE_TURRET1 ? Servo.Direction.REVERSE : Servo.Direction.FORWARD);
+        turret2.setDirection(REVERSE_TURRET2 ? Servo.Direction.REVERSE : Servo.Direction.FORWARD);
+        turret1.setPosition(TURRET_SERVO_POS_AT_ZERO);
+        turret2.setPosition(TURRET_SERVO_POS_AT_ZERO);
 
         telemetry.addLine("Glasswing_blue ready");
         telemetry.update();
@@ -278,13 +315,9 @@ public class Glasswing_blue extends LinearOpMode {
             // Intake: flower bar down runs it automatically; the trigger reverses and overrides everything
             boolean reversing = gamepad1.left_trigger > TRIGGER_THRESHOLD;
             boolean intaking = !reversing && (gamepad1.left_bumper || !flowerBarUp);
-            if (reversing) {
-                intake.setPower(INTAKE_REVERSE_POWER);
-            } else if (intaking) {
-                intake.setPower(INTAKE_IN_POWER);
-            } else {
-                intake.setPower(0);
-            }
+            double intakePower = reversing ? INTAKE_REVERSE_POWER : intaking ? INTAKE_IN_POWER : 0;
+            intake.setPower(intakePower);
+            intake2.setPower(intakePower);
 
             // Rumble when a ball has been in range for BALL_SEEN_RUMBLE_SEC while intaking; the intake itself keeps running
             double distanceIn = Double.NaN;
@@ -315,11 +348,35 @@ public class Glasswing_blue extends LinearOpMode {
             double pedroX = START_X_PEDRO + odoX * Math.cos(startHeadingRad) - odoY * Math.sin(startHeadingRad);
             double pedroY = START_Y_PEDRO + odoX * Math.sin(startHeadingRad) + odoY * Math.cos(startHeadingRad);
             double pedroHeadingDeg = START_HEADING_PEDRO_DEG + pinpoint.getHeading(AngleUnit.DEGREES);
-            double[] aimPoint = aimPointForY(pedroY); // {x, y}; hand this to the aiming code
+            double[] aimPoint = aimPointForY(pedroY); // {x, y}; the turret tracks this
+
+            // Turret: point at the aim point. Angle relative to the robot's front, wrapped to [-pi, pi]
+            double angleToAim = Math.atan2(aimPoint[1] - pedroY, aimPoint[0] - pedroX);
+            double relative = angleToAim - Math.toRadians(pedroHeadingDeg);
+            relative = Math.atan2(Math.sin(relative), Math.cos(relative));
+
+            // Encoder angle from the zero position, wrapped into [MIN, MIN + 360)
+            double desiredDeg = Math.toDegrees(relative) - TURRET_ZERO_ANGLE_DEG - TURRET_MIN_ANGLE_DEG;
+            desiredDeg = TURRET_MIN_ANGLE_DEG + desiredDeg - 360 * Math.floor(desiredDeg / 360);
+
+            // Targets in the unreachable gap go to the nearest end of travel, then stay a little inside the limits
+            double targetDeg = desiredDeg;
+            if (desiredDeg > TURRET_MAX_ANGLE_DEG) {
+                double gapMid = (TURRET_MAX_ANGLE_DEG + TURRET_MIN_ANGLE_DEG + 360) / 2;
+                targetDeg = desiredDeg > gapMid ? TURRET_MIN_ANGLE_DEG : TURRET_MAX_ANGLE_DEG;
+            }
+            targetDeg = Math.max(TURRET_MIN_ANGLE_DEG + TURRET_LIMIT_MARGIN_DEG,
+                    Math.min(TURRET_MAX_ANGLE_DEG - TURRET_LIMIT_MARGIN_DEG, targetDeg));
+
+            double servoPos = Range.clip(TURRET_SERVO_POS_AT_ZERO
+                    + TURRET_SERVO_SIGN * targetDeg * TURRET_SERVO_PER_TURRET / SERVO_RANGE_DEG, 0.0, 1.0);
+            turret1.setPosition(servoPos);
+            turret2.setPosition(servoPos);
 
             // Telemetry
             telemetry.addData("Pedro pose", "x %.1f, y %.1f, heading %.1f", pedroX, pedroY, pedroHeadingDeg);
             telemetry.addData("Aim point", "x %.0f, y %.0f (%s)", aimPoint[0], aimPoint[1], pedroY > AIM_FLIP_Y ? "before flip" : "after flip");
+            telemetry.addData("Turret", "target %.1f deg, servo %.3f", targetDeg, servoPos);
             telemetry.addData("Drive mode (Back to toggle)", fieldCentric ? "FIELD-CENTRIC" : "ROBOT-RELATIVE");
             telemetry.addData("Drive speed", "%s | translate %.2f, turn %.2f", gamepad1.a ? "SLUG" : "normal", translateSpeed, DRIVE_SPEED);
             telemetry.addData("Heading", "%.2f degrees", imu.getRobotYawPitchRollAngles().getYaw(AngleUnit.DEGREES));
